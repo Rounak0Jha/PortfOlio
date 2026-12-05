@@ -40,39 +40,67 @@ systemReduce.addEventListener('change', e => setReduced(e.matches));
 // Sound is preferred on by default. Respect browser autoplay policy and saved opt-out.
 const audio = $('#soundtrack'), soundButton = $('#sound');
 const mutedIcon = '<path d="M3 9h4l5-4v14l-5-4H3zM16 9l5 6m0-6-5 6"/>', soundIcon = '<path d="M3 9h4l5-4v14l-5-4H3zM16 9q4 3 0 6m3-9q7 6 0 12"/>';
-let wantsSound = true, startingSound = false, fadeFrame = 0;
+let wantsSound = true, pendingSound = null, soundGeneration = 0, soundBlocked = false, retryTimer = 0, recoveryCount = 0;
 try { wantsSound = localStorage.getItem('portfolio-sound') !== 'off'; } catch {}
-audio.volume = 0;
+// Set audible volume before play: mobile Safari may ignore scripted volume changes.
+audio.volume = .5;
 function syncSound() {
     const playing = !audio.paused && !audio.ended && !audio.error;
     soundButton.setAttribute('aria-pressed', String(wantsSound));
-    soundButton.setAttribute('aria-label', wantsSound ? 'Turn soundtrack off' : 'Turn soundtrack on');
-    soundButton.title = wantsSound ? (playing ? 'Turn soundtrack off' : 'Sound enabled · waiting for interaction or buffering') : 'Turn soundtrack on';
+    soundButton.setAttribute('aria-label', !wantsSound ? 'Turn soundtrack on' : playing ? 'Turn soundtrack off' : 'Play soundtrack');
+    soundButton.title = !wantsSound ? 'Turn soundtrack on' : playing ? 'Turn soundtrack off' : soundBlocked ? 'Tap to play soundtrack' : 'Sound enabled · loading';
     soundButton.querySelector('svg').innerHTML = wantsSound ? soundIcon : mutedIcon;
 }
-function fadeSound(target, done) {
-    cancelAnimationFrame(fadeFrame); const from = audio.volume, start = performance.now();
-    function step(t) { const p = Math.min(1,(t-start)/350); audio.volume = from+(target-from)*p; if(p<1) fadeFrame=requestAnimationFrame(step); else done?.(); }
-    fadeFrame=requestAnimationFrame(step);
+function startSound(trusted = false) {
+    if (!wantsSound || (!audio.paused && !audio.error) || (pendingSound && !trusted)) return;
+    if (soundBlocked && !trusted) return;
+    if (audio.error && trusted) audio.load();
+    const generation = ++soundGeneration;
+    soundBlocked = false;
+    // Call play synchronously inside the trusted gesture, even if an earlier attempt is pending.
+    let attempt;
+    try { attempt = audio.play(); } catch { soundBlocked = true; syncSound(); return; }
+    pendingSound = Promise.resolve(attempt);
+    pendingSound.then(() => { if (!wantsSound) audio.pause(); })
+        .catch(error => { if (generation === soundGeneration) soundBlocked = error.name === 'NotAllowedError'; })
+        .finally(() => { if (generation === soundGeneration) { pendingSound = null; syncSound(); } });
+    syncSound();
 }
-async function startSound() {
-    if (!wantsSound || startingSound || !audio.paused) return;
-    startingSound = true;
-    try { await audio.play(); if(wantsSound) fadeSound(.5); else audio.pause(); }
-    catch { /* A trusted interaction can retry if autoplay was blocked. */ }
-    finally { startingSound=false; syncSound(); }
+function recoverSound() {
+    if (!wantsSound || soundBlocked || recoveryCount >= 2 || retryTimer) return;
+    retryTimer = setTimeout(() => {
+        retryTimer = 0;
+        if (!wantsSound || soundBlocked || (!audio.error && audio.readyState >= 3)) return;
+        recoveryCount++;
+        const position = audio.currentTime;
+        ++soundGeneration; pendingSound = null;
+        audio.load();
+        if (position > 0) audio.addEventListener('loadedmetadata', () => { try { audio.currentTime = position; } catch {} }, {once:true});
+        startSound();
+    }, 4500);
 }
-for(const event of ['playing','pause','ended','error','waiting']) audio.addEventListener(event,syncSound);
-function unlockSound(e) { if(e.isTrusted && !e.target.closest?.('#sound')) startSound(); }
-for(const event of ['pointerup','touchend','keydown','click']) document.addEventListener(event,unlockSound,{passive:true});
+for (const event of ['playing','pause','ended','error','waiting','stalled','canplay']) audio.addEventListener(event, () => {
+    if (event === 'playing') { clearTimeout(retryTimer); retryTimer = 0; recoveryCount = 0; soundBlocked = false; }
+    if (['error','waiting','stalled'].includes(event)) recoverSound();
+    syncSound();
+});
+function unlockSound(e) {
+    if (!e.isTrusted || e.target.closest?.('#sound')) return;
+    // Mouse activation is pointerdown; touch activation is pointerup/touchend.
+    if (e.type === 'pointerdown' && e.pointerType !== 'mouse') return;
+    startSound(true);
+}
+for (const event of ['pointerdown','pointerup','touchend','keydown','click']) document.addEventListener(event, unlockSound, {passive:true});
 soundButton.onclick = () => {
+    if (wantsSound && audio.paused) { recoveryCount = 0; startSound(true); return; }
     wantsSound = !wantsSound;
-    try { localStorage.setItem('portfolio-sound',wantsSound?'on':'off'); } catch {}
-    if(wantsSound) { if(audio.paused) startSound(); else fadeSound(.5); }
-    else { if(startingSound) audio.pause(); fadeSound(0,()=>{if(!wantsSound)audio.pause();}); }
+    try { localStorage.setItem('portfolio-sound', wantsSound ? 'on' : 'off'); } catch {}
+    if (wantsSound) { recoveryCount = 0; startSound(true); }
+    else { ++soundGeneration; pendingSound = null; clearTimeout(retryTimer); retryTimer = 0; audio.pause(); }
     syncSound();
 };
-syncSound(); if(wantsSound) startSound();
+window.addEventListener('online', () => { if (wantsSound) { recoveryCount = 0; startSound(); } });
+syncSound(); if (wantsSound) startSound();
 // Photo viewer. Delegation also covers gallery items and changing spreads.
 const modal = $('#modal'), modalContent = $('#modal-content');
 function showPhoto(src, caption) { modalContent.replaceChildren(); const img = new Image(), p = document.createElement('p'); img.decoding = "async"; img.src = src; img.alt = caption; p.textContent = caption; modalContent.append(img, p); if (!modal.open)
@@ -143,11 +171,32 @@ function skill(i) { if (selectedSkill === i)
     return; selectedSkill = i; const [title, copy, project] = DATA.skills[i]; $('#skill-title').textContent = title; $('#skill-copy').textContent = copy; $('#skill-project').textContent = project; selectPressed('[data-skill]', 'skill', i); $$('[data-wire]').forEach(p => p.classList.toggle('selected', +p.dataset.wire === i)); }
 $$('[data-skill]').forEach(b => b.onclick = () => { manual[6] = true; skill(+b.dataset.skill); });
 skill(0);
-function changePerspective() { const el = $('.life-layout'); el.classList.toggle('alt'); $('.life-note h3').textContent = el.classList.contains('alt') ? 'Stay curious.' : 'More than code.'; if (!reduced) {
-    el.classList.remove('change-in');
-    void el.offsetWidth;
-    el.classList.add('change-in');
-} layoutDirty = true; requestTick(); }
+// Life: a scroll-driven, reversible photographic exhibition.
+const lifeLayout = $('.life-layout');
+const lifePhotos = $$('.photo', lifeLayout);
+let lifeFocus = -1, lifeOffset = 0;
+function focusLife(progress) {
+    const next = (Math.min(3, Math.floor(clamp(progress) * 4)) + lifeOffset) % lifePhotos.length;
+    if (next === lifeFocus) return;
+    lifeFocus = next;
+    lifePhotos.forEach((photo, i) => {
+        photo.dataset.depth = (i - next + lifePhotos.length) % lifePhotos.length;
+    });
+    lifeLayout.dataset.focus = next;
+    layoutDirty = true;
+}
+function changePerspective() {
+    lifeOffset = (lifeOffset + 1) % lifePhotos.length;
+    focusLife(currentP);
+    $('.life-note h3').textContent = lifeOffset % 2 ? 'Stay curious.' : 'More than code.';
+    requestTick();
+}
+focusLife(0);
+lifeLayout.addEventListener('transitionend', e => {
+    if (e.target.matches('.photo') && e.propertyName === 'width') {
+        layoutDirty = true; requestTick();
+    }
+});
 // Bounded gallery: no absolute positioning or off-screen photo stacks.
 let galleryMode = 'canvas', galleryPage = 0, filmIndex = 0, lastGalleryKey = '';
 const board = $('#gallery-board');
@@ -294,7 +343,17 @@ function threadLayout(s) { const svg = $('.thread', s), stage = stages[+s.datase
     svg.append(dots);
     $$('path', svg).forEach(p => p.setAttribute('mask', 'url(#' + mask.id + ')'));
     dots.setAttribute('mask', 'url(#' + mask.id + ')');
-    c = { mask, dots, pts: [] };
+    // A single visual traveller rides the existing, content-masked route.
+    const voyager = document.createElementNS(NS, 'g');
+    voyager.classList.add('route-voyager');
+    voyager.setAttribute('mask', 'url(#' + mask.id + ')');
+    const marker = document.createElementNS(NS, 'g');
+    for (const cls of ['voyager-halo','voyager-orbit','voyager-core']) {
+        const circle = document.createElementNS(NS, 'ellipse');
+        circle.setAttribute('class',cls); marker.append(circle);
+    }
+    voyager.append(marker); svg.append(voyager);
+    c = { mask, dots, pts: [], voyager, marker, path: $('.ink',svg), length: $('.ink',svg).getTotalLength() };
     threadCache.set(s, c);
 } function rect(x, y, w, h, fill) { let e = document.createElementNS(NS, 'rect'); for (let [k, v] of Object.entries({ x, y, width: w, height: h, fill }))
     e.setAttribute(k, v); return e; } c.mask.replaceChildren(rect(0, 0, 1000, 650, 'white')); const protect = [...s.querySelectorAll('h1,h2,h3,h4,p,.eyebrow,.micro,figcaption,.photo-hit,.demo,.control-row,.book,.typewall,.formword,.process-list,.process-poster,.network-core,.skill-node,.gallery-modes,.gallery-bottom,.signature,.socials,.hero-title,.word-art')]; const sx = 1000 / box.width, sy = 650 / box.height; let exclusions = []; for (let e of protect) {
@@ -309,6 +368,23 @@ function threadLayout(s) { const svg = $('.thread', s), stage = stages[+s.datase
     c.mask.append(rect(a.x, a.y, a.w, a.h, 'black'));
 } // Keep the seam endpoints clear even when content overlaps the route mask.
  c.mask.append(rect(470,0,60,24,'white'), rect(470,626,60,24,'white'));
+ // Keep the traveller circular in screen pixels, even on narrow viewports.
+ // A non-scaling SVG stroke measures dashes in screen space. Cache the
+ // scaled arc length so the traveller and the ink use the same distance.
+ const scaleKey=`${box.width.toFixed(2)}:${box.height.toFixed(2)}`;
+ if(c.scaleKey!==scaleKey){
+    c.scaleKey=scaleKey; c.arc=[{d:0,l:0}];
+    let prev=c.path.getPointAtLength(0), total=0;
+    for(let k=1;k<=180;k++){
+        const d=c.length*k/180, pt=c.path.getPointAtLength(d);
+        total+=Math.hypot((pt.x-prev.x)/sx,(pt.y-prev.y)/sy);
+        c.arc.push({d,l:total});prev=pt;
+    }
+    c.screenLength=total;
+    c.path.style.setProperty('--route-dash', String(total/c.length));
+ }
+ const radii = [9,6,2.8];
+ [...c.marker.children].forEach((e,i)=>{e.setAttribute('rx',radii[i]*sx);e.setAttribute('ry',radii[i]*sy);});
  c.dots.replaceChildren(); c.pts = []; let path = $('.ink', svg), len = path.getTotalLength(); for (let k of [.14, .32, .52, .72, .9]) {
     let pt = path.getPointAtLength(len * k);
     if (exclusions.some(a => pt.x > a.x - 7 && pt.x < a.x + a.w + 7 && pt.y > a.y - 7 && pt.y < a.y + a.h + 7))
@@ -321,8 +397,22 @@ function threadLayout(s) { const svg = $('.thread', s), stage = stages[+s.datase
     c.dots.append(dot);
     c.pts.push(dot);
 } }
-function updateThread(s, p) { const c = threadCache.get(s); if (!c)
-    return; c.pts.forEach(dot => dot.classList.toggle('reached', p >= +dot.dataset.at)); }
+function updateThread(s, p, isVisible) { const c = threadCache.get(s); if (!c)
+    return; c.pts.forEach(dot => dot.classList.toggle('reached', p >= +dot.dataset.at));
+    // The marker follows the existing draw progress. Fade at shared endpoints,
+    // keeping both route segments intact during sticky-stage handoff.
+    const i=+s.dataset.index, stage=stages[i];
+    if (isVisible === undefined) { const visible=stage.getBoundingClientRect(); isVisible=visible.bottom>0 && visible.top<innerHeight; }
+    const show=!reduced && i!==9 && isVisible;
+    if(c.lastDraw===p && c.lastShow===show)return; c.lastDraw=p;c.lastShow=show;
+    c.voyager.style.opacity=show?String(clamp((1-p)/.07)*clamp(p/.12)):'0';
+    if(show){
+        const target=c.screenLength*p, arc=c.arc;
+        let lo=0,hi=arc.length-1;
+        while(hi-lo>1){const mid=(lo+hi)>>1;if(arc[mid].l<target)lo=mid;else hi=mid;}
+        const a=arc[lo],b=arc[hi],f=(target-a.l)/Math.max(.0001,b.l-a.l);
+        const pt=c.path.getPointAtLength(a.d+(b.d-a.d)*f);c.marker.setAttribute('transform',`translate(${pt.x.toFixed(2)} ${pt.y.toFixed(2)})`);}
+}
 window.addEventListener('resize', () => { layoutDirty = true; requestTick(); requestAnimationFrame(fitGallery); });
 // The background thread is distinct per scene, shares its endpoint and grows with local scroll.
 function motion(i, p) { const s = chapters[i], stage = stages[i], q = p; stage.style.setProperty('--travel', reduced ? .5 : q); stage.style.setProperty('--exit', reduced ? 0 : ease(range(q, .76, 1))); stage.style.setProperty('--enter', reduced ? 1 : ease(range(q, 0, .23))); if (i === 0) {
@@ -364,6 +454,7 @@ else if (i === 6) {
     $$('.skill-node').forEach((e, j) => e.style.setProperty('--node-y', `${reduced ? 0 : Math.sin(q * Math.PI + j) * 3}px`));
 }
 else if (i === 7) {
+    focusLife(q);
     $$('.life-layout .photo-hit').forEach((e, j) => e.style.setProperty('--fragment-shift', `${reduced ? 0 : (j % 2 ? 1 : -1) * (1 - ease(range(q, 0, .32))) * 7}px`));
 }
 else if (i === 8) {
@@ -371,8 +462,8 @@ else if (i === 8) {
         showGallery(Math.min(3, Math.floor(q * 4)), "canvas");
 } stage.style.setProperty('--bridge', reduced ? 0 : ease(range(p, .68, 1))); if (i === 0)
     applyVector(p); }
-function tick(t) { raf = 0; const top = scrollY, mid = top + innerHeight * .45; let idx = chapters.findIndex(s => mid >= s.offsetTop && mid < s.offsetTop + s.offsetHeight); if (idx < 0)
-    idx = top <= 0 ? 0 : chapters.length - 1; const s = chapters[idx], stage = stages[idx]; let p = clamp((top - s.offsetTop) / Math.max(1, s.offsetHeight - stage.offsetHeight)); currentP = p; if (idx !== active) {
+function tick(t) { raf = 0; const top = scrollY, vh = innerHeight, mid = top + vh * .45; const metrics = chapters.map((s,i) => ({top:s.offsetTop,height:s.offsetHeight, bounds:stages[i].getBoundingClientRect(), w:stages[i].clientWidth,h:stages[i].clientHeight})); let idx = metrics.findIndex(s => mid >= s.top && mid < s.top + s.height); if (idx < 0)
+    idx = top <= 0 ? 0 : chapters.length - 1; const s = chapters[idx], stage = stages[idx]; let p = clamp((top - metrics[idx].top) / Math.max(1, metrics[idx].height - metrics[idx].h)); currentP = p; if (idx !== active) {
     layoutDirty = true;
     if (active >= 0)
         chapters[active].classList.remove('active');
@@ -397,12 +488,15 @@ function tick(t) { raf = 0; const top = scrollY, mid = top + innerHeight * .45; 
 } // Update every route independently of the active chapter's content animation.
 for (let i = 0; i < chapters.length; i++) {
     const chapter = chapters[i], stage = stages[i];
-    const progress = clamp((top - chapter.offsetTop) / Math.max(1, chapter.offsetHeight - stage.offsetHeight));
+    const m = metrics[i], progress = clamp((top - m.top) / Math.max(1, m.height - m.h));
     const draw = reduced ? 1 : .12 + progress * .88;
     stage.style.setProperty('--dash', 1 - draw);
-    if (!threadCache.has(chapter) && stage.getBoundingClientRect().bottom > 0 && stage.getBoundingClientRect().top < innerHeight) threadLayout(chapter);
-    updateThread(chapter, draw);
+    const visible = m.bounds.bottom > 0 && m.bounds.top < vh;
+    if (!threadCache.has(chapter) && visible) threadLayout(chapter);
+    updateThread(chapter, draw, visible);
+    updateGravity(i, progress, visible, m.w, m.h);
 }
+updateContinuity(top,idx);
 if (idx === 9 && finale(t))
     requestTick(); }
 function requestTick() { if (!raf)
@@ -724,7 +818,8 @@ $$('.extrude').forEach(word => { for (const face of Array.from(word.children)) {
     Array.from(text).forEach((letter, i) => { const n = document.createElement('i'); n.textContent = letter; n.style.setProperty('--letter', i); n.style.setProperty('--letter-tilt', `${(i % 2 ? 1 : -1) * (3 + i % 3 * 2)}deg`); face.append(n); });
 } });
 // Vector wordmark and eight-strip typography reconstruction.
-function setFormProgress(v) { v = clamp(v, 0, 100); const p = v / 100, split = Math.sin(Math.PI * p); $('.scene-3').style.setProperty('--form', v); $('#form-range').value = v; const phase = p < .23 ? 0 : p < .67 ? 1 : p < .92 ? 2 : 3; $('#form-state').textContent = ['Structure.', 'Deconstruct.', 'Reassemble.', 'Expression.'][phase]; $('#form-stage-label').textContent = ['01 / A grid gives ideas order', '02 / Separate the elements', '03 / Change their relationships', '04 / Give the idea a new form'][phase]; $$('.form-meter i').forEach((el, i) => el.classList.toggle('reached', i <= phase)); $$('.form-strip').forEach((g, i) => { const x = +g.dataset.x, sgn = i % 2 ? 1 : -1, dy = sgn * split * (10 + (i % 3) * 5), dx = (i - 3.5) * split * 4, rot = sgn * split * (2 + i % 3), pivot = .38 + i * .035, flip = Math.max(.16, Math.abs(Math.cos(Math.PI * ease(range(p, pivot - .10, pivot + .10))))), sx = (1 - .23 * split) * flip; g.setAttribute('transform', `translate(${dx} ${dy}) translate(${x} 144) rotate(${rot}) scale(${sx} ${1 - .06 * split}) translate(${-x} -144)`); $('.structure-face', g).setAttribute('opacity', p < pivot ? 1 : 0); $('.expression-face', g).setAttribute('opacity', p >= pivot ? 1 : 0); }); $('.typewall').dataset.phase = String(phase); }
+var lastFormValue;
+function setFormProgress(v) { v = clamp(v, 0, 100); if(lastFormValue===v)return; lastFormValue=v; const p = v / 100, split = Math.sin(Math.PI * p); $('.scene-3').style.setProperty('--form', v); $('#form-range').value = v; const phase = p < .23 ? 0 : p < .67 ? 1 : p < .92 ? 2 : 3; $('#form-state').textContent = ['Structure.', 'Deconstruct.', 'Reassemble.', 'Expression.'][phase]; $('#form-stage-label').textContent = ['01 / A grid gives ideas order', '02 / Separate the elements', '03 / Change their relationships', '04 / Give the idea a new form'][phase]; $$('.form-meter i').forEach((el, i) => el.classList.toggle('reached', i <= phase)); $$('.form-strip').forEach((g, i) => { const x = +g.dataset.x, sgn = i % 2 ? 1 : -1, dy = sgn * split * (10 + (i % 3) * 5), dx = (i - 3.5) * split * 4, rot = sgn * split * (2 + i % 3), pivot = .38 + i * .035, flip = Math.max(.16, Math.abs(Math.cos(Math.PI * ease(range(p, pivot - .10, pivot + .10))))), sx = (1 - .23 * split) * flip; g.setAttribute('transform', `translate(${dx} ${dy}) translate(${x} 144) rotate(${rot}) scale(${sx} ${1 - .06 * split}) translate(${-x} -144)`); $('.structure-face', g).setAttribute('opacity', p < pivot ? 1 : 0); $('.expression-face', g).setAttribute('opacity', p >= pivot ? 1 : 0); }); $('.typewall').dataset.phase = String(phase); }
 let formAnim = 0;
 function animateForm(target) { cancelAnimationFrame(formAnim); const a = +$('#form-range').value, t = performance.now(); function step(now) { let k = reduced ? 1 : clamp((now - t) / 1250); setFormProgress(a + (target - a) * ease(k)); if (k < 1)
     formAnim = requestAnimationFrame(step); } formAnim = requestAnimationFrame(step); }
@@ -804,3 +899,181 @@ function warmChapters(index) {
 }
 function startWarmup(){warmChapters(Math.max(0,active));}
 if(document.readyState==='complete')setTimeout(startWarmup,500);else window.addEventListener('load',()=>setTimeout(startWarmup,500),{once:true});
+
+// Spatial Edition — isolated camera. Never transform sticky stages, routes, or the island.
+(() => {
+    const views = stages.slice(0,9).map((stage,i) => ({stage, scene:$('.scene',stage), chapter:chapters[i], i, pose:null}));
+    const projects = $$('.work-track .project');
+    const html = document.documentElement;
+    let frame=0, lastTop=scrollY, lastTime=performance.now(), velocity=0, lastWork=-1, lastStrength=-1, dirty=false, lastMask=0;
+    const small=()=>innerWidth<=680 || matchMedia('(pointer:coarse)').matches;
+    const power=()=>reduced ? 0 : (small() ? .32 : compactQuality ? .66 : 1);
+    const write=(el,name,value)=>el.style.setProperty(name,value);
+    const reset=(v)=>{if(v.pose===null)return;v.scene.removeAttribute('data-spatial-moving');for(const k of ['--camera-x','--camera-y','--camera-z','--camera-scale','--plane-lift','--plane-tilt','--layer-near','--layer-far'])v.scene.style.removeProperty(k);v.stage.style.removeProperty('--atmosphere-shift');v.pose=null;};
+    function camera(t){
+        frame=0;
+        const top=scrollY, dt=Math.max(8,Math.min(64,t-lastTime));
+        const speed=clamp((top-lastTop)/dt,-3.4,3.4);
+        velocity+=(speed-velocity)*Math.min(1,dt/90);
+        lastTop=top;lastTime=t;
+        const strength=power();
+        html.classList.toggle('spatial-enabled',!!strength);
+        let moving=false;
+        const measurements=views.map(v=>({r:v.stage.getBoundingClientRect(),top:v.chapter.offsetTop,height:v.chapter.offsetHeight}));
+        for(const v of views){
+            const m=measurements[v.i], r=m.r, h=r.height;
+            if(!strength || r.bottom<=0 || r.top>=innerHeight){reset(v);continue;}
+            // Entry and exit depend on actual screen exposure, not active chapter selection.
+            const incoming=clamp(r.top/(h*.72)), outgoing=clamp(-r.top/(h*.72));
+            const edge=ease(Math.max(incoming,outgoing)), direction=incoming-outgoing;
+            const local=clamp((top-m.top)/Math.max(1,m.height-h));
+            const wave=Math.sin(local*Math.PI*2);
+            const vBias=clamp(velocity/2.6,-1,1);
+            const tilt=(direction*15 + vBias*edge*3)*strength;
+            const yaw=(wave*2.6 + vBias*1.8)*strength;
+            const z=-edge*145*strength;
+            const lift=(-direction*38 + wave*7)*strength;
+            write(v.scene,'--camera-x',`${tilt.toFixed(2)}deg`);
+            write(v.scene,'--camera-y',`${(yaw*edge).toFixed(2)}deg`);
+            write(v.scene,'--camera-z',`${z.toFixed(1)}px`);
+            write(v.scene,'--camera-scale',`${(1-edge*.035*strength).toFixed(4)}`);
+            write(v.scene,'--plane-lift',`${lift.toFixed(1)}px`);
+            write(v.scene,'--plane-tilt',`${(yaw*1.35).toFixed(2)}deg`);
+            write(v.scene,'--layer-near',`${((wave*10+direction*12)*strength).toFixed(1)}px`);
+            write(v.scene,'--layer-far',`${((-wave*7-direction*8)*strength).toFixed(1)}px`);
+            write(v.stage,'--atmosphere-shift',`${((local-.5)*-52*strength).toFixed(1)}px`);
+            v.scene.toggleAttribute('data-spatial-moving',edge>.015);
+            v.pose=edge; moving ||= edge>.015;
+        }
+        // Project motion is separate from the existing horizontal track and its controls.
+        const track=$('.work-track'), pos=Number(track.style.getPropertyValue('--work-pos'))||0;
+        if(pos!==lastWork || strength!==lastStrength){lastWork=pos;lastStrength=strength; projects.forEach((card,i)=>{const distance=clamp(i-pos,-1,1);const amount=Math.abs(distance)*strength;write(card,'--card-y',`${(-distance*19*strength).toFixed(2)}deg`);write(card,'--card-scale',`${(1-amount*.045).toFixed(3)}`);write(card,'--card-z',`${(-amount*90).toFixed(1)}px`);});}
+        // Update masks for visible chapters at a bounded rate; preserve route endpoints.
+        if(strength && moving && t-lastMask>120){lastMask=t;for(const v of views)if(v.pose!==null)threadLayout(v.chapter);dirty=true;}
+        if(dirty&&!moving){layoutDirty=true;requestTick();dirty=false;}
+        if(Math.abs(velocity)>.015 || Math.abs(speed)>.015) schedule();
+    }
+    function schedule(){if(!frame)frame=requestAnimationFrame(camera);}
+    addEventListener('scroll',schedule,{passive:true});addEventListener('resize',schedule,{passive:true});
+    $('#motion-toggle').addEventListener('click',schedule);systemReduce.addEventListener('change',schedule);
+    // Manual project selection uses the existing handler, then refreshes the spatial pose.
+    $$('[data-work],#context-action').forEach(e=>e.addEventListener('click',schedule));
+    schedule();
+})();
+
+// Spatial Continuity: one shared, non-interactive wireframe sculpture, with a
+// continuous chapter phase. It never transforms a stage or receives input.
+const continuity = document.createElementNS(NS,'svg');
+continuity.setAttribute('class','continuity-sculpture');
+continuity.setAttribute('viewBox','0 0 112 80');
+continuity.setAttribute('aria-hidden','true');
+continuity.setAttribute('focusable','false');
+const continuityPaths = Array.from({length:3},(_,i)=>{
+    const path=document.createElementNS(NS,'path');
+    path.setAttribute('class',`continuity-ring ring-${i}`);continuity.append(path);return path;
+});
+const continuityCenter=document.createElementNS(NS,'circle');
+continuityCenter.setAttribute('cx','56');continuityCenter.setAttribute('cy','40');continuityCenter.setAttribute('r','2');continuity.append(continuityCenter);
+document.body.append(continuity);
+let lastContinuity=-1;
+function updateContinuity(top,idx){
+    if(innerWidth<900 || reduced){continuity.style.opacity='0';lastContinuity=-1;return;}
+    const index=Math.max(0,chapters.findLastIndex(chapter=>chapter.offsetTop<=top));
+    const chapter=chapters[index];
+    // Normalise against actual chapter boundaries, not a separate animation clock.
+    const coordinate=Math.max(0,Math.min(chapters.length-1,index+(top-chapter.offsetTop)/Math.max(1,chapter.offsetHeight)));
+    if(Math.abs(coordinate-lastContinuity)<.0004)return;
+    lastContinuity=coordinate;
+    const a=Math.floor(coordinate), b=Math.min(a+1,chapters.length-1), f=coordinate-a;
+    const color=(v)=>v.slice(1).match(/../g).map(x=>parseInt(x,16));
+    const rgb=color(palettes[a].line).map((v,i)=>Math.round(v+(color(palettes[b].line)[i]-v)*f));
+    continuity.style.color=`rgb(${rgb.join(',')})`;
+    continuity.style.opacity=String(0.95*(1-clamp((coordinate-8.5)*2)));
+    const phase=coordinate*Math.PI*.66;
+    const exponent=1.1+1.5*(.5+.5*Math.sin(coordinate*Math.PI*.46));
+    continuityPaths.forEach((path,k)=>{
+        const points=[];
+        const tilt=.8+k*Math.PI/3+phase*.52;
+        const turn=phase*.7+k*.31;
+        for(let j=0;j<=32;j++){
+            const angle=j/32*Math.PI*2;
+            const x=30*Math.sign(Math.cos(angle))*Math.pow(Math.abs(Math.cos(angle)),exponent);
+            const y=30*Math.sign(Math.sin(angle))*Math.pow(Math.abs(Math.sin(angle)),exponent);
+            const y2=y*Math.cos(tilt), z=y*Math.sin(tilt);
+            const x2=x*Math.cos(turn)+z*Math.sin(turn),z2=-x*Math.sin(turn)+z*Math.cos(turn);
+            const perspective=150/(150-z2);
+            points.push(`${(56+x2*perspective).toFixed(1)} ${(40+y2*perspective).toFixed(1)}`);
+        }
+        path.setAttribute('d','M'+points.join(' L')+' Z');
+    });
+}
+
+// Gravity typography — deterministic poses driven by the existing chapter scroll.
+// Each chapter owns its floor. No timers, independent animation or physics engine.
+const gravityWords = ['ORIGIN','WHY','UNFOLD','CREATE','EVOLVE','BUILD','CONNECT','LIVE','REMEMBER','BECOMING'];
+const gravityMeasure = document.createElement('canvas').getContext('2d');
+const gravityLayers = stages.map((stage,i) => {
+    const layer = document.createElement('div');
+    layer.className = 'gravity-type';
+    layer.setAttribute('aria-hidden','true');
+    layer.dataset.word = gravityWords[i];
+    const word = document.createElement('div');
+    word.className = 'gravity-word';
+    const glyphs = Array.from(gravityWords[i], (letter,j) => {
+        const el = document.createElement('span');
+        el.textContent = letter;
+        const seed = ((j+1)*.618034+i*.414214)%1;
+        const sign = (j+i)%2 ? -1 : 1;
+        word.append(el);
+        return {el, seed, sign, last:null};
+    });
+    layer.append(word);
+    if (i===stages.length-1) $('.finale-portrait',stage).after(layer);
+    else stage.prepend(layer);
+    return {layer,word,glyphs,w:0,h:0,size:0,last:null};
+});
+function updateGravity(i,p,visible,w,h){
+    const g=gravityLayers[i];
+    if (!g) return;
+    if (!visible || reduced) {
+        if(g.layer.classList.contains('is-visible'))g.layer.classList.remove('is-visible');
+        g.last=null; return;
+    }
+    const stage=stages[i]; w ??= stage.clientWidth; h ??= stage.clientHeight;
+    if(w!==g.w || h!==g.h){
+        g.w=w;g.h=h;g.last=null;
+        gravityMeasure.font='800 100px Arial, Helvetica, sans-serif';
+        const units=g.glyphs.reduce((sum,v)=>sum+gravityMeasure.measureText(v.el.textContent).width/100,0);
+        // Keep the whole word on the surface, including long words on phones.
+        g.size=Math.min(w*.96/units,h*.47,w<=680?230:390);
+        g.word.style.fontSize=`${g.size.toFixed(2)}px`;
+    }
+    g.layer.classList.add('is-visible');
+    if(g.last===p)return;
+    g.last=p;
+    const n=g.glyphs.length;
+    for(let j=0;j<n;j++){
+        const v=g.glyphs[j];
+        const start=.025+j/Math.max(1,n-1)*.34;
+        const t=clamp((p-start)/.43);
+        if(v.last===t && g.word.dataset.width===String(w) && g.word.dataset.height===String(h))continue;
+        v.last=t;
+        if(t===0){v.el.style.visibility='hidden';continue;}
+        v.el.style.visibility='visible';
+        // Ballistic acceleration, sideways drift and a damped two-hop landing.
+        // All coordinates are functions of scroll; reverse scroll exactly reverses them.
+        const fall=.72, distance=h+g.size*1.35;
+        const f=clamp(t/fall), land=clamp((t-fall)/(1-fall));
+        const bounce=land<.62 ? Math.sin(land/.62*Math.PI)*.16 : Math.sin((land-.62)/.38*Math.PI)*.045;
+        const drift=Math.min(w*.17,g.size*.88)*(0.55+v.seed*.45);
+        const x=t<fall ? v.sign*drift*((1-f)*Math.cos(f*2.5)+.12*f) : v.sign*drift*.12*(1-land);
+        const y=t<fall ? -distance*(1-f*f) : -g.size*bounce;
+        const rz=t<fall ? v.sign*((44+v.seed*74)*(1-f)-8*f+22*Math.sin(f*Math.PI*1.4)*(1-f)) : -v.sign*8*(1-land)*Math.cos(land*Math.PI*2.5);
+        const ry=t<fall ? v.sign*(55+v.seed*25)*(1-f)*Math.cos(f*3.5) : 0;
+        const z=t<fall ? g.size*.22*Math.sin(f*Math.PI) : 0;
+        v.el.style.transform=`translate3d(${x.toFixed(2)}px,${y.toFixed(2)}px,${z.toFixed(2)}px) rotateZ(${rz.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg)`;
+    }
+    g.word.dataset.width=String(w);g.word.dataset.height=String(h);
+    g.layer.dataset.progress=p.toFixed(4);
+}
+requestTick();
